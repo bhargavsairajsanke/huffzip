@@ -1,0 +1,6 @@
+build*/
+/huffzip
+*.exe
+*.o
+*.hz
+.vscode/
