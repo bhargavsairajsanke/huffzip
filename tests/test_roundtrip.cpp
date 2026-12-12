@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "huffzip/archive.hpp"
 #include "huffzip/codec.hpp"
 #include "huffzip/huffman.hpp"
 #include "huffzip/lz77.hpp"
@@ -65,7 +66,67 @@ static void checkPrefixFree(const hz::FreqTable& f) {
     if (used >= 2) CHECK(kraft == 1.0L);   // a complete prefix code
 }
 
+template <class F>
+static bool throws(F f) {
+    try { f(); } catch (const std::exception&) { return true; }
+    return false;
+}
+
+static void folderTests() {
+    const fs::path dir = fs::temp_directory_path() / "hz_folder_test";
+    fs::remove_all(dir);
+    const fs::path src = dir / "src", z = dir / "a.hz", out = dir / "out";
+    fs::create_directories(src / "sub" / "deeper");
+    fs::create_directories(src / "empty_dir");
+    Bytes big;
+    for (size_t i = 0; i < (2u << 20) + 7; ++i) big.push_back(static_cast<uint8_t>(i % 251));
+    writeAll(src / "big.bin", big);
+    writeAll(src / "empty.txt", {});
+    writeAll(src / "sub" / "deeper" / "with space.txt", {'h', 'i'});
+
+    const auto c = hz::compressFolder(src.string(), z.string());
+    CHECK(c.files == 3 && c.dirs == 3);
+    CHECK(hz::isArchive(z.string()));
+    CHECK(hz::listArchive(z.string()).size() == 6);
+    hz::extractArchive(z.string(), out.string());
+    CHECK(readAll(out / "big.bin") == big);
+    CHECK(fs::file_size(out / "empty.txt") == 0);
+    CHECK(fs::is_directory(out / "empty_dir"));
+    CHECK(readAll(out / "sub" / "deeper" / "with space.txt") == (Bytes{'h', 'i'}));
+    // An existing folder is never overwritten.
+    CHECK(throws([&] { hz::extractArchive(z.string(), out.string()); }));
+
+    // An archive written inside its own folder must not include itself, even when rerun.
+    const fs::path inner = src / "self.hz";
+    hz::compressFolder(src.string(), inner.string());
+    CHECK(hz::compressFolder(src.string(), inner.string()).files == 3);
+    fs::remove(inner);
+
+    // Damaged and hostile archives fail and leave nothing behind.
+    const Bytes good = readAll(z);
+    const fs::path bad = dir / "bad.hz", badOut = dir / "bad_out";
+    const auto rejects = [&](const Bytes& d) {
+        writeAll(bad, d);
+        CHECK(throws([&] { hz::extractArchive(bad.string(), badOut.string()); }));
+        CHECK(!fs::exists(badOut) && !fs::exists(dir / "bad_out.partial0"));
+    };
+    rejects(Bytes(good.begin(), good.end() - 1));             // missing end marker
+    rejects(Bytes(good.begin(), good.begin() + good.size() / 2));
+    Bytes flipped = good;
+    flipped[good.size() - 2] ^= 1;                            // last file's checksum
+    rejects(flipped);
+    for (const std::string p : {"../evil", "/tmp/evil", "a/../../evil", "a//b", "."}) {
+        Bytes d = {'H', 'Z', 'I', 'P', 3, 1, static_cast<uint8_t>(p.size()), 0, 0, 0};
+        d.insert(d.end(), p.begin(), p.end());
+        d.push_back(0);
+        rejects(d);
+    }
+    fs::remove_all(dir);
+    std::puts("  ok  folder archives");
+}
+
 int main() {
+    folderTests();
     std::mt19937 rng(12345);
 
     roundTrip("empty", {});

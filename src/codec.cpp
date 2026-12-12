@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "blocks.hpp"
+#include "huffzip/archive.hpp"
 #include "huffzip/bit_io.hpp"
 #include "huffzip/huffman.hpp"
 #include "huffzip/lz77.hpp"
@@ -18,12 +20,16 @@ namespace fs = std::filesystem;
 namespace hz {
 namespace {
 
-constexpr char kMagic[4] = {'H', 'Z', 'I', 'P'};
-constexpr uint8_t kVersion = 2;       // 1 = Huffman only, 2 = LZ77 + Huffman
-constexpr size_t kBlock = 1 << 20;    // 1 MiB blocks keep memory use constant
 constexpr uint8_t kStored = 0;        // block kept as it is
 constexpr uint8_t kPacked = 1;        // block is LZ77 + Huffman
-constexpr size_t kChunk = 1 << 16;   // 64 KiB I/O chunks: constant memory use
+
+double secondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+}  // namespace
+
+namespace detail {
 
 void writeU64(std::ostream& o, uint64_t v) {           // little-endian, portable
     for (int i = 0; i < 8; ++i) o.put(static_cast<char>((v >> (8 * i)) & 0xFF));
@@ -37,10 +43,6 @@ uint64_t readU64(std::istream& in) {
         v |= static_cast<uint64_t>(c) << (8 * i);
     }
     return v;
-}
-
-double secondsSince(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void writeU32(std::ostream& o, uint32_t v) {
@@ -66,6 +68,10 @@ void writeBytes(std::ostream& o, const void* p, size_t n) {
     o.write(static_cast<const char*>(p), static_cast<std::streamsize>(n));
 }
 
+}  // namespace detail
+
+namespace {
+
 // Decode `count` symbols with canonical Huffman codes.
 Bytes huffmanDecode(std::istream& in, const DecodeTable& dec, uint64_t count) {
     BitReader br(in);
@@ -85,6 +91,10 @@ Bytes huffmanDecode(std::istream& in, const DecodeTable& dec, uint64_t count) {
     }
     return out;
 }
+
+}  // namespace
+
+namespace detail {
 
 // One block: LZ77 first, then Huffman on the LZ77 token bytes.
 void writeBlock(std::ostream& out, const Bytes& raw) {
@@ -140,7 +150,27 @@ Bytes readBlock(std::istream& in) {
     return lz77Decompress(tokens, rawSize);
 }
 
-}  // namespace
+// Move past one block without decoding it; returns its raw size.
+size_t skipBlock(std::istream& in) {
+    const int type = in.get();
+    if (type != kStored && type != kPacked) throw std::runtime_error("corrupt or truncated block");
+    const size_t rawSize = readU32(in);
+    if (rawSize == 0 || rawSize > kBlock) throw std::runtime_error("corrupt block size");
+    size_t skip = rawSize;
+    if (type == kPacked) {
+        readU32(in);  // token size
+        const size_t payloadSize = readU32(in);
+        if (payloadSize >= rawSize) throw std::runtime_error("corrupt block size");
+        skip = payloadSize + kAlphabet;  // code lengths + Huffman bits
+    }
+    in.ignore(static_cast<std::streamsize>(skip));
+    if (static_cast<size_t>(in.gcount()) != skip) throw std::runtime_error("truncated file");
+    return rawSize;
+}
+
+}  // namespace detail
+
+using namespace detail;
 
 Stats compressFile(const std::string& inPath, const std::string& outPath) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -192,6 +222,8 @@ Stats decompressFile(const std::string& inPath, const std::string& outPath) {
     if (!in || std::memcmp(magic, kMagic, 4) != 0)
         throw std::runtime_error("not a HZIP file (bad magic number)");
     const int version = in.get();
+    if (version == kArchiveVersion)
+        throw std::runtime_error("this is a folder archive; use extractArchive");
     if (version != 1 && version != kVersion)
         throw std::runtime_error("unsupported format version");
 

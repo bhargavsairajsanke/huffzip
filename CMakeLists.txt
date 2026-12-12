@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # Core library: everything except main(), so tests can link against it too.
-add_library(hzcore src/lz77.cpp src/huffman.cpp src/codec.cpp)
+add_library(hzcore src/lz77.cpp src/huffman.cpp src/codec.cpp src/archive.cpp)
 target_include_directories(hzcore PUBLIC include)
 if(NOT MSVC)
   target_compile_options(hzcore PRIVATE -Wall -Wextra -Wpedantic)
